@@ -166,7 +166,7 @@ if uploaded_file is not None:
 
     # 3) Zeit & Werte vereinheitlichen
     try:
-        df_use[zeit_col] = pd.to_datetime(df_use[zeit_col])
+        df_use[zeit_col] = pd.to_datetime(df_use[zeit_col], dayfirst=True, errors="coerce")
     except Exception as e:
         st.error(f"Konnte die Zeitspalte '{zeit_col}' nicht in Datum/Zeit umwandeln: {e}")
         st.stop()
