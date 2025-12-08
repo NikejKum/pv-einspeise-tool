@@ -11,9 +11,9 @@ st.title("PV-Einspeise-Auswertung mit Schwelle und Tarifen")
 
 st.markdown(
     "Dieses Tool wertet Viertelstunden-Messdateien (CSV oder Excel) aus. "
-    "Es erkennt automatisch, ob es sich um eine Energiegemeinschaft-Datei "
-    "handelt und nutzt dann nur **„Erzeugung lt Messung“**. "
-    "Egal ob Monats- oder Jahresdatei: Die Auswertung erfolgt immer pro Monat."
+    "Es erkennt automatisch Energiegemeinschaft-Dateien und wertet nur "
+    "**„Erzeugung lt Messung“** aus. Es können eine oder mehrere Dateien "
+    "(Monate oder Jahr) hochgeladen werden; die Auswertung erfolgt immer pro Monat."
 )
 
 # --------------------------------------------------
@@ -42,7 +42,7 @@ st.subheader("Tarif-Einstellungen")
 
 tarif_mode = st.radio(
     "Tarif-Modus wählen",
-    ["ÖMAG Monatstarife 2024/2025", "Fixer Einspeisetarif (für alle Monate)"]
+    ["ÖMAG Monatstarife 2024/2025 (automatisch)", "Fixer Einspeisetarif (für alle Monate)"]
 )
 
 fixer_tarif_ct = None
@@ -86,95 +86,132 @@ oemag_2025 = {
     "202512": 9.167,
 }
 
-if tarif_mode == "ÖMAG Monatstarife 2024/2025":
-    jahr = st.selectbox("ÖMAG-Tarifjahr", ["2024", "2025"])
-    tarife_basis = oemag_2024 if jahr == "2024" else oemag_2025
-else:
-    jahr = None
-    tarife_basis = {}
-
-# Tarife anpassbar anzeigen (nur im ÖMAG-Modus)
-if tarif_mode == "ÖMAG Monatstarife 2024/2025":
-    st.markdown("**Monatstarife (ct/kWh) – bei Bedarf anpassen:**")
-    cols = st.columns(4)
-    tarife = {}
-    keys = sorted(tarife_basis.keys())
-    for i, key in enumerate(keys):
-        col = cols[i % 4]
-        with col:
-            tarife[key] = col.number_input(
-                key,
-                value=float(tarife_basis[key]),
-                key=f"tarif_{key}"
-            )
-else:
-    tarife = {}
-
 # --------------------------------------------------
-# Datei-Upload (CSV oder Excel)
+# Datei-Upload (eine oder mehrere Dateien)
 # --------------------------------------------------
-st.subheader("Messdatei hochladen")
-uploaded_file = st.file_uploader(
-    "CSV oder Excel mit Viertelstundenwerten auswählen",
+st.subheader("Messdatei(en) hochladen")
+uploaded_files = st.file_uploader(
+    "CSV oder Excel mit Viertelstundenwerten auswählen (eine oder mehrere Dateien)",
     type=["csv", "xlsx", "xls"],
-    accept_multiple_files=False
+    accept_multiple_files=True
 )
 
 # --------------------------------------------------
 # Verarbeitung
 # --------------------------------------------------
-if uploaded_file is not None:
-    name = uploaded_file.name
-    ext = os.path.splitext(name)[1].lower()
+if uploaded_files:
+    dfs = []
+    detected_years = set()
 
-    # 1) Datei laden
-    try:
-        if ext == ".csv":
-            df_raw = pd.read_csv(uploaded_file, sep=";", decimal=",", encoding="latin-1")
-        else:
-            df_raw = pd.read_excel(uploaded_file, engine="openpyxl")
-    except Exception as e:
-        st.error(f"Fehler beim Einlesen der Datei **{name}**: {e}")
-        st.stop()
+    for uploaded_file in uploaded_files:
+        name = uploaded_file.name
+        ext = os.path.splitext(name)[1].lower()
 
-    # 2) Prüfen, ob Energiegemeinschaft-Format
-    is_eg = (
-        "OBIS Kurzbeschreibung" in df_raw.columns
-        and (df_raw["OBIS Kurzbeschreibung"] == "Erzeugung lt Messung").any()
-    )
-
-    if is_eg:
-        st.info("Energiegemeinschaft-Datei erkannt – es wird nur **„Erzeugung lt Messung“** ausgewertet.")
-        df_use = df_raw[df_raw["OBIS Kurzbeschreibung"] == "Erzeugung lt Messung"].copy()
-        if "Startdatum" not in df_use.columns:
-            st.error("In der Energiegemeinschaft-Datei fehlt die Spalte 'Startdatum'.")
+        # 1) Datei laden
+        try:
+            if ext == ".csv":
+                df_raw = pd.read_csv(uploaded_file, sep=";", decimal=",", encoding="latin-1")
+            else:
+                df_raw = pd.read_excel(uploaded_file, engine="openpyxl")
+        except Exception as e:
+            st.error(f"Fehler beim Einlesen von **{name}**: {e}")
             st.stop()
-        zeit_col = "Startdatum"
-    else:
-        df_use = df_raw.copy()
-        if "Startdatum" in df_use.columns:
+
+        # 2) Energiegemeinschaft erkennen
+        is_eg = (
+            "OBIS Kurzbeschreibung" in df_raw.columns
+            and (df_raw["OBIS Kurzbeschreibung"] == "Erzeugung lt Messung").any()
+        )
+
+        if is_eg:
+            st.info(f"Energiegemeinschaft-Datei erkannt ({name}) – es wird nur **„Erzeugung lt Messung“** ausgewertet.")
+            df_use = df_raw[df_raw["OBIS Kurzbeschreibung"] == "Erzeugung lt Messung"].copy()
+            if "Startdatum" not in df_use.columns:
+                st.error(f"In der Datei **{name}** fehlt die Spalte 'Startdatum'.")
+                st.stop()
             zeit_col = "Startdatum"
-        elif "Zeit" in df_use.columns:
-            zeit_col = "Zeit"
         else:
-            st.error("Konnte keine Zeitspalte finden (erwartet 'Startdatum' oder 'Zeit').")
+            df_use = df_raw.copy()
+            if "Startdatum" in df_use.columns:
+                zeit_col = "Startdatum"
+            elif "Zeit" in df_use.columns:
+                zeit_col = "Zeit"
+            else:
+                st.error(f"Konnte in **{name}** keine Zeitspalte finden (erwartet 'Startdatum' oder 'Zeit').")
+                st.stop()
+
+        if "Wert" not in df_use.columns:
+            st.error(f"In der Datei **{name}** fehlt die Spalte 'Wert' mit den kWh-Werten.")
             st.stop()
 
-    if "Wert" not in df_use.columns:
-        st.error("In der Datei fehlt die Spalte 'Wert' mit den kWh-Werten.")
+        # 3) Zeitspalte konvertieren (deutsches Datumsformat zulassen)
+        try:
+            df_use[zeit_col] = pd.to_datetime(df_use[zeit_col], dayfirst=True, errors="coerce")
+        except Exception as e:
+            st.error(f"Konnte die Zeitspalte '{zeit_col}' in **{name}** nicht umwandeln: {e}")
+            st.stop()
+
+        df_use = df_use.dropna(subset=[zeit_col])
+
+        # erkannte Jahre merken
+        detected_years.update(df_use[zeit_col].dt.year.unique().tolist())
+
+        dfs.append(df_use[[zeit_col, "Wert"]])
+
+    if not dfs:
+        st.warning("Keine auswertbaren Daten gefunden.")
         st.stop()
 
-    # 3) Zeit & Werte vereinheitlichen
-    try:
-        df_use[zeit_col] = pd.to_datetime(df_use[zeit_col], dayfirst=True, errors="coerce")
-    except Exception as e:
-        st.error(f"Konnte die Zeitspalte '{zeit_col}' nicht in Datum/Zeit umwandeln: {e}")
-        st.stop()
+    # 4) Alle Dateien zusammenführen
+    df_all = pd.concat(dfs, ignore_index=True)
+    df_all["Wert"] = df_all["Wert"].astype(float)
 
-    werte = df_use["Wert"].astype(float)
-    zeiten = df_use[zeit_col]
+    # --------------------------------------------------
+    # ÖMAG-Jahr automatisch wählen (falls Modus ÖMAG)
+    # --------------------------------------------------
+    if tarif_mode.startswith("ÖMAG"):
+        if len(detected_years) == 0:
+            st.error("Konnte kein Messjahr aus den Daten ermitteln.")
+            st.stop()
+        elif len(detected_years) == 1:
+            jahr_auto = int(list(detected_years)[0])
+        else:
+            # mehrere Jahre – konservativ das jüngste Jahr wählen
+            jahr_auto = int(max(detected_years))
 
-    # 4) Monats-Key & Schwellenanteil bilden
+        if jahr_auto == 2024:
+            tarife_basis = oemag_2024
+        elif jahr_auto == 2025:
+            tarife_basis = oemag_2025
+        else:
+            st.error(f"Für das erkannte Jahr {jahr_auto} sind keine ÖMAG-Tarife hinterlegt.")
+            st.stop()
+
+        st.markdown(
+            f"Erkannte Messjahre: **{', '.join(str(j) for j in sorted(detected_years))}** – "
+            f"es werden die ÖMAG-Tarife **{jahr_auto}** verwendet."
+        )
+
+        st.markdown("**Monatstarife (ct/kWh) – bei Bedarf anpassen:**")
+        cols = st.columns(4)
+        tarife = {}
+        keys = sorted(tarife_basis.keys())
+        for i, key in enumerate(keys):
+            col = cols[i % 4]
+            with col:
+                tarife[key] = col.number_input(
+                    key,
+                    value=float(tarife_basis[key]),
+                    key=f"tarif_{key}"
+                )
+    else:
+        tarife = {}
+        jahr_auto = None
+
+    # 5) Monats-Key & Schwellenanteil
+    zeiten = df_all[zeit_col]
+    werte = df_all["Wert"]
+
     df_monatsbasis = pd.DataFrame()
     df_monatsbasis["MonatKey"] = zeiten.dt.strftime("%Y%m")
     df_monatsbasis["Wert"] = werte
@@ -182,13 +219,13 @@ if uploaded_file is not None:
     schwelle_kwh = schwelle_kw * (intervall_min / 60.0)
     df_monatsbasis["über_Schwelle"] = (df_monatsbasis["Wert"] - schwelle_kwh).clip(lower=0)
 
-    # 5) Monats-Summen
+    # 6) Monats-Summen
     monats_summen = df_monatsbasis.groupby("MonatKey").agg(
         einspeisung_kwh=("Wert", "sum"),
         ueber_schwelle_kwh=("über_Schwelle", "sum"),
     ).reset_index()
 
-    # 6) Tarif- und Erlösberechnung pro Monat
+    # 7) Tarif- und Erlösberechnung pro Monat
     rows = []
     gesamt_einspeisung = 0.0
     gesamt_ueber = 0.0
@@ -239,7 +276,7 @@ if uploaded_file is not None:
 
     df_res = pd.DataFrame(rows).sort_values("##sort_key")
 
-    # GESAMT-Zeile
+    # 8) GESAMT-Zeile
     if gesamt_einspeisung > 0:
         avg_tarif_ct = gesamt_verg / gesamt_einspeisung * 100.0
     else:
@@ -279,7 +316,8 @@ if uploaded_file is not None:
         )
     else:
         st.markdown(
-            f"- Verwendete ÖMAG-Tarife des Jahres **{jahr}** (monatsgenau, oben anpassbar)."
+            f"- ÖMAG-Tarife wurden automatisch anhand der Messjahre gewählt "
+            f"(z.B. {jahr_auto}). Werte oben bei Bedarf anpassbar."
         )
 
     st.markdown(
@@ -287,4 +325,4 @@ if uploaded_file is not None:
     )
 
 else:
-    st.info("Bitte eine CSV- oder Excel-Datei mit Viertelstundenwerten hochladen.")
+    st.info("Bitte eine oder mehrere CSV- oder Excel-Dateien mit Viertelstundenwerten hochladen.")
