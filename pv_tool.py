@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 from datetime import datetime
+import os
 
 # --------------------------------------------------
 # Seitentitel und Layout
@@ -9,9 +10,10 @@ st.set_page_config(page_title="PV-Einspeise-Auswertung", layout="wide")
 st.title("PV-Einspeise-Auswertung mit Schwelle und Tarifen")
 
 st.markdown(
-    "Dieses Tool wertet Viertelstunden-CSV-Dateien im ÖMAG-Format aus "
-    "(Spalte **Wert** in kWh) und berechnet Einspeisung, Anteil über der "
-    "Schwelle sowie Vergütung und Gebühren."
+    "Dieses Tool wertet Viertelstunden-Messdateien (CSV oder Excel) aus. "
+    "Es erkennt automatisch, ob es sich um eine Energiegemeinschaft-Datei "
+    "handelt und nutzt dann nur **„Erzeugung lt Messung“**. "
+    "Egal ob Monats- oder Jahresdatei: Die Auswertung erfolgt immer pro Monat."
 )
 
 # --------------------------------------------------
@@ -46,14 +48,13 @@ tarif_mode = st.radio(
 fixer_tarif_ct = None
 if tarif_mode == "Fixer Einspeisetarif (für alle Monate)":
     fixer_tarif_ct = st.number_input(
-        "Fixer Einspeisetarif (ct/kWh, gilt für alle hochgeladenen Monate)",
+        "Fixer Einspeisetarif (ct/kWh, gilt für alle enthaltenen Monate)",
         value=8.0,
         min_value=0.0
     )
 
 # --------------------------------------------------
 # ÖMAG-Tarife 2024 und 2025
-# (Werte können bei Bedarf manuell angepasst werden)
 # --------------------------------------------------
 oemag_2024 = {
     "202401": 9.79,
@@ -110,106 +111,121 @@ else:
     tarife = {}
 
 # --------------------------------------------------
-# Hilfsfunktionen: Zeitraum & Monatsschlüssel aus Dateiname
+# Datei-Upload (CSV oder Excel)
 # --------------------------------------------------
-def monat_key_from_filename(name: str) -> str:
-    """
-    Ermittelt YYYYMM aus dem LETZTEN Datumspaar im Dateinamen
-    (Zeitraum der Messwerte, nicht Download-Datum vorne).
-
-    Beispiel:
-      20251206-AT-Format-...-20250301-20250331-QH.csv
-      -> Monats-Key = 202503
-    """
-    parts = name.split("-")
-    # von hinten nach vorne durchsuchen
-    for p in reversed(parts):
-        if len(p) == 8 and p.isdigit():
-            return p[:6]  # YYYYMM
-    return "unbekannt"
-
-
-def zeitraum_aus_filename(name: str) -> str:
-    """
-    Erzeugt eine gut lesbare Bezeichnung aus Start- und Enddatum
-    im Dateinamen, z.B. 'Sep 2025 (01.09.–30.09.)'.
-    """
-    parts = name.split("-")
-    for i in range(len(parts) - 1):
-        if len(parts[i]) == 8 and parts[i].isdigit() and len(parts[i + 1]) == 8 and parts[i + 1].isdigit():
-            try:
-                start = datetime.strptime(parts[i], "%Y%m%d")
-                ende = datetime.strptime(parts[i + 1], "%Y%m%d")
-                return start.strftime("%b %Y") + f" ({start.strftime('%d.%m.')}–{ende.strftime('%d.%m.')})"
-            except Exception:
-                continue
-    return name  # Fallback: kompletter Dateiname
-
-# --------------------------------------------------
-# CSV-Upload
-# --------------------------------------------------
-st.subheader("Monats-CSV-Dateien hochladen")
-uploaded_files = st.file_uploader(
-    "ÖMAG-CSV-Dateien (Viertelstundenwerte, Spalte 'Wert') auswählen",
-    type=["csv"],
-    accept_multiple_files=True
+st.subheader("Messdatei hochladen")
+uploaded_file = st.file_uploader(
+    "CSV oder Excel mit Viertelstundenwerten auswählen",
+    type=["csv", "xlsx", "xls"],
+    accept_multiple_files=False
 )
 
 # --------------------------------------------------
 # Verarbeitung
 # --------------------------------------------------
-if uploaded_files:
+if uploaded_file is not None:
+    name = uploaded_file.name
+    ext = os.path.splitext(name)[1].lower()
+
+    # 1) Datei laden
+    try:
+        if ext == ".csv":
+            df_raw = pd.read_csv(uploaded_file, sep=";", decimal=",", encoding="latin-1")
+        else:
+            df_raw = pd.read_excel(uploaded_file, engine="openpyxl")
+    except Exception as e:
+        st.error(f"Fehler beim Einlesen der Datei **{name}**: {e}")
+        st.stop()
+
+    # 2) Prüfen, ob Energiegemeinschaft-Format
+    is_eg = (
+        "OBIS Kurzbeschreibung" in df_raw.columns
+        and (df_raw["OBIS Kurzbeschreibung"] == "Erzeugung lt Messung").any()
+    )
+
+    if is_eg:
+        st.info("Energiegemeinschaft-Datei erkannt – es wird nur **„Erzeugung lt Messung“** ausgewertet.")
+        df_use = df_raw[df_raw["OBIS Kurzbeschreibung"] == "Erzeugung lt Messung"].copy()
+        if "Startdatum" not in df_use.columns:
+            st.error("In der Energiegemeinschaft-Datei fehlt die Spalte 'Startdatum'.")
+            st.stop()
+        zeit_col = "Startdatum"
+    else:
+        df_use = df_raw.copy()
+        if "Startdatum" in df_use.columns:
+            zeit_col = "Startdatum"
+        elif "Zeit" in df_use.columns:
+            zeit_col = "Zeit"
+        else:
+            st.error("Konnte keine Zeitspalte finden (erwartet 'Startdatum' oder 'Zeit').")
+            st.stop()
+
+    if "Wert" not in df_use.columns:
+        st.error("In der Datei fehlt die Spalte 'Wert' mit den kWh-Werten.")
+        st.stop()
+
+    # 3) Zeit & Werte vereinheitlichen
+    try:
+        df_use[zeit_col] = pd.to_datetime(df_use[zeit_col])
+    except Exception as e:
+        st.error(f"Konnte die Zeitspalte '{zeit_col}' nicht in Datum/Zeit umwandeln: {e}")
+        st.stop()
+
+    werte = df_use["Wert"].astype(float)
+    zeiten = df_use[zeit_col]
+
+    # 4) Monats-Key & Schwellenanteil bilden
+    df_monatsbasis = pd.DataFrame()
+    df_monatsbasis["MonatKey"] = zeiten.dt.strftime("%Y%m")
+    df_monatsbasis["Wert"] = werte
+
+    schwelle_kwh = schwelle_kw * (intervall_min / 60.0)
+    df_monatsbasis["über_Schwelle"] = (df_monatsbasis["Wert"] - schwelle_kwh).clip(lower=0)
+
+    # 5) Monats-Summen
+    monats_summen = df_monatsbasis.groupby("MonatKey").agg(
+        einspeisung_kwh=("Wert", "sum"),
+        ueber_schwelle_kwh=("über_Schwelle", "sum"),
+    ).reset_index()
+
+    # 6) Tarif- und Erlösberechnung pro Monat
     rows = []
     gesamt_einspeisung = 0.0
     gesamt_ueber = 0.0
     gesamt_verg = 0.0
     gesamt_geb = 0.0
 
-    for uf in uploaded_files:
-        name = uf.name
-        monat_key = monat_key_from_filename(name)
-        anzeige_monat = zeitraum_aus_filename(name)
+    for _, row in monats_summen.sort_values("MonatKey").iterrows():
+        monat_key = str(row["MonatKey"])
+        total_kwh = float(row["einspeisung_kwh"])
+        ueber_kwh = float(row["ueber_schwelle_kwh"])
 
-        # Tarif bestimmen
         if tarif_mode == "Fixer Einspeisetarif (für alle Monate)":
             tarif_ct = fixer_tarif_ct
         else:
             if monat_key not in tarife:
-                st.warning(
-                    f"Für Datei **{name}** wurde kein passender ÖMAG-Tarif gefunden "
-                    f"(Monatsschlüssel aus Zeitraum: {monat_key}). Datei wird übersprungen."
-                )
+                st.warning(f"Kein ÖMAG-Tarif für Monat {monat_key} gefunden – Monat wird übersprungen.")
                 continue
             tarif_ct = float(tarife[monat_key])
-
-        # CSV lesen (ÖMAG-Export: latin-1/Windows-1252)
-        try:
-            df = pd.read_csv(uf, sep=";", decimal=",", encoding="latin-1")
-        except Exception as e:
-            st.error(f"Fehler beim Einlesen von {name}: {e}")
-            continue
-
-        if "Wert" not in df.columns:
-            st.error(f"In Datei **{name}** fehlt die Spalte 'Wert'.")
-            continue
-
-        total_kwh = float(df["Wert"].sum())
-        ueber_kwh = float((df["Wert"] - schwelle_kwh).clip(lower=0).sum())
 
         tarif_eur = tarif_ct / 100.0
         verguetung = total_kwh * tarif_eur
         gebuehr = ueber_kwh * (gebuehr_ct / 100.0)
         netto = verguetung - gebuehr
 
+        jahr_m = monat_key[:4]
+        mon_m = monat_key[4:]
+        label = f"{mon_m}.{jahr_m}"
+
         rows.append({
-            "Zeitraum (aus Datei)": anzeige_monat,
+            "Zeitraum (Monat)": label,
             "Einspeisung (kWh)": round(total_kwh, 2),
             f"Über {schwelle_kw:.1f} kW (kWh)": round(ueber_kwh, 2),
             "Tarif (ct/kWh)": round(tarif_ct, 3),
             "Vergütung (€)": round(verguetung, 2),
             f"Gebühr über {schwelle_kw:.1f} kW (€)": round(gebuehr, 2),
             "Ertrag nach Gebühr (€)": round(netto, 2),
-            "##sort_key": monat_key,  # nur für Sortierung
+            "##sort_key": monat_key,
         })
 
         gesamt_einspeisung += total_kwh
@@ -217,52 +233,58 @@ if uploaded_files:
         gesamt_verg += verguetung
         gesamt_geb += gebuehr
 
-    if rows:
-        df_res = pd.DataFrame(rows).sort_values("##sort_key")
+    if not rows:
+        st.warning("Keine auswertbaren Monatsdaten gefunden.")
+        st.stop()
 
-        # Gesamtreihe hinzufügen (Gesamt am Ende)
-        if gesamt_einspeisung > 0:
-            avg_tarif_ct = gesamt_verg / gesamt_einspeisung * 100.0
-        else:
-            avg_tarif_ct = 0.0
+    df_res = pd.DataFrame(rows).sort_values("##sort_key")
 
-        total_row = {
-            "Zeitraum (aus Datei)": "GESAMT",
-            "Einspeisung (kWh)": round(gesamt_einspeisung, 2),
-            f"Über {schwelle_kw:.1f} kW (kWh)": round(gesamt_ueber, 2),
-            "Tarif (ct/kWh)": round(avg_tarif_ct, 3),
-            "Vergütung (€)": round(gesamt_verg, 2),
-            f"Gebühr über {schwelle_kw:.1f} kW (€)": round(gesamt_geb, 2),
-            "Ertrag nach Gebühr (€)": round(gesamt_verg - gesamt_geb, 2),
-            "##sort_key": "999999",
-        }
+    # GESAMT-Zeile
+    if gesamt_einspeisung > 0:
+        avg_tarif_ct = gesamt_verg / gesamt_einspeisung * 100.0
+    else:
+        avg_tarif_ct = 0.0
 
-        df_res = pd.concat([df_res, pd.DataFrame([total_row])], ignore_index=True)
-        df_res = df_res.drop(columns=["##sort_key"])
+    total_row = {
+        "Zeitraum (Monat)": "GESAMT",
+        "Einspeisung (kWh)": round(gesamt_einspeisung, 2),
+        f"Über {schwelle_kw:.1f} kW (kWh)": round(gesamt_ueber, 2),
+        "Tarif (ct/kWh)": round(avg_tarif_ct, 3),
+        "Vergütung (€)": round(gesamt_verg, 2),
+        f"Gebühr über {schwelle_kw:.1f} kW (€)": round(gesamt_geb, 2),
+        "Ertrag nach Gebühr (€)": round(gesamt_verg - gesamt_geb, 2),
+        "##sort_key": "999999",
+    }
 
-        st.subheader("Ergebnis-Tabelle")
-        st.dataframe(df_res, use_container_width=True)
+    df_res = pd.concat([df_res, pd.DataFrame([total_row])], ignore_index=True)
+    df_res = df_res.drop(columns=["##sort_key"])
 
-        # Download als CSV
-        csv_data = df_res.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            "Ergebnis als CSV herunterladen",
-            data=csv_data,
-            file_name="pv_auswertung.csv",
-            mime="text/csv"
-        )
+    # Anzeige
+    st.subheader("Ergebnis-Tabelle")
+    st.dataframe(df_res, use_container_width=True)
 
-        if tarif_mode == "Fixer Einspeisetarif (für alle Monate)":
-            st.markdown(
-                f"- Verwendeter fixer Einspeisetarif: **{fixer_tarif_ct:.3f} ct/kWh** für alle Dateien."
-            )
-        else:
-            st.markdown(
-                f"- Verwendete ÖMAG-Tarife des Jahres **{jahr}** (monatsgenau, anpassbar oben)."
-            )
+    # Download
+    csv_data = df_res.to_csv(index=False).encode("utf-8")
+    st.download_button(
+        "Ergebnis als CSV herunterladen",
+        data=csv_data,
+        file_name="pv_auswertung.csv",
+        mime="text/csv"
+    )
 
+    # Hinweise
+    if tarif_mode == "Fixer Einspeisetarif (für alle Monate)":
         st.markdown(
-            f"- Gebühr: **{gebuehr_ct:.2f} ct/kWh** auf den Anteil über **{schwelle_kw:.1f} kW**."
+            f"- Verwendeter fixer Einspeisetarif: **{fixer_tarif_ct:.3f} ct/kWh** für alle Monate."
         )
+    else:
+        st.markdown(
+            f"- Verwendete ÖMAG-Tarife des Jahres **{jahr}** (monatsgenau, oben anpassbar)."
+        )
+
+    st.markdown(
+        f"- Gebühr: **{gebuehr_ct:.2f} ct/kWh** auf den Anteil über **{schwelle_kw:.1f} kW**."
+    )
+
 else:
-    st.info("Bitte eine oder mehrere ÖMAG-CSV-Dateien hochladen.")
+    st.info("Bitte eine CSV- oder Excel-Datei mit Viertelstundenwerten hochladen.")
